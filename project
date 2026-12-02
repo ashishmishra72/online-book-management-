@@ -1,0 +1,1083 @@
+
+using Microsoft.EntityFrameworkCore;
+using Microsoft.AspNetCore.Http;
+using System.Net;
+
+// ======================================================
+// ONLINE BOOKSHOP MANAGEMENT SYSTEM
+// ASP.NET CORE .NET 8 + C# + SQL SERVER
+// ======================================================
+
+var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddDbContext<BookShopContext>(options =>
+    options.UseSqlServer(
+        builder.Configuration.GetConnectionString("BookShopConnection")
+        ?? "Server=(localdb)\\MSSQLLocalDB;Database=OnlineBookShopDB;Trusted_Connection=True;TrustServerCertificate=True;"));
+
+builder.Services.AddDistributedMemoryCache();
+builder.Services.AddSession(options =>
+{
+    options.Cookie.HttpOnly = true;
+    options.Cookie.IsEssential = true;
+});
+
+var app = builder.Build();
+
+app.UseStaticFiles();
+app.UseSession();
+
+// ======================================================
+// DATABASE INITIALIZATION
+// ======================================================
+
+using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<BookShopContext>();
+    db.Database.EnsureCreated();
+
+    if (!db.Categories.Any())
+    {
+        db.Categories.AddRange(
+            new Category { CatName = "Fiction", CatDescription = "Novels and stories" },
+            new Category { CatName = "Biography", CatDescription = "Life stories" },
+            new Category { CatName = "Self Help", CatDescription = "Personal growth" },
+            new Category { CatName = "Technology", CatDescription = "Programming and IT" }
+        );
+        db.SaveChanges();
+    }
+
+    if (!db.Authors.Any())
+    {
+        db.Authors.AddRange(
+            new Author { AutName = "Paulo Coelho", AutGender = "Male", AutCountry = "Other" },
+            new Author { AutName = "A.P.J. Abdul Kalam", AutGender = "Male", AutCountry = "India" },
+            new Author { AutName = "James Clear", AutGender = "Male", AutCountry = "USA" },
+            new Author { AutName = "Jane Austen", AutGender = "Female", AutCountry = "UK" },
+            new Author { AutName = "Robert C. Martin", AutGender = "Male", AutCountry = "USA" }
+        );
+        db.SaveChanges();
+    }
+
+    if (!db.Books.Any())
+    {
+        db.Books.AddRange(
+            new Book { BName = "The Alchemist", AuthorId = 1, CategoryId = 1, BQty = 25, BPrice = 350 },
+            new Book { BName = "Wings of Fire", AuthorId = 2, CategoryId = 2, BQty = 40, BPrice = 420 },
+            new Book { BName = "Atomic Habits", AuthorId = 3, CategoryId = 3, BQty = 30, BPrice = 499 },
+            new Book { BName = "Pride and Prejudice", AuthorId = 4, CategoryId = 1, BQty = 18, BPrice = 299 },
+            new Book { BName = "Clean Code", AuthorId = 5, CategoryId = 4, BQty = 12, BPrice = 899 }
+        );
+        db.SaveChanges();
+    }
+
+    if (!db.Sellers.Any())
+    {
+        db.Sellers.AddRange(
+            new Seller { SellName = "Ravi Kumar", SellEmail = "ravi@bookshop.com", SellPhone = "9876543210", SellAddress = "Chennai" },
+            new Seller { SellName = "Anita Sharma", SellEmail = "anita@bookshop.com", SellPhone = "9123456780", SellAddress = "Mumbai" },
+            new Seller { SellName = "John Miller", SellEmail = "john@bookshop.com", SellPhone = "9988776655", SellAddress = "Delhi" }
+        );
+        db.SaveChanges();
+    }
+}
+
+// ======================================================
+// LOGIN
+// DEMO CREDENTIALS: admin / admin123
+// ======================================================
+
+app.MapGet("/", (HttpContext ctx) =>
+{
+    if (ctx.Session.GetString("User") != null)
+        return Results.Redirect("/dashboard");
+
+    return Results.Content(LoginPage(), "text/html");
+});
+
+app.MapPost("/login", async (HttpContext ctx) =>
+{
+    var form = await ctx.Request.ReadFormAsync();
+
+    string username = form["username"].ToString();
+    string password = form["password"].ToString();
+
+    if (username == "admin" && password == "admin123")
+    {
+        ctx.Session.SetString("User", username);
+        return Results.Redirect("/dashboard");
+    }
+
+    return Results.Content(
+        LoginPage("Invalid username or password"),
+        "text/html");
+});
+
+app.MapGet("/logout", (HttpContext ctx) =>
+{
+    ctx.Session.Clear();
+    return Results.Redirect("/");
+});
+
+// ======================================================
+// DASHBOARD
+// ======================================================
+
+app.MapGet("/dashboard", async (HttpContext ctx, BookShopContext db) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    int books = await db.Books.CountAsync();
+    int authors = await db.Authors.CountAsync();
+    int sellers = await db.Sellers.CountAsync();
+    int categories = await db.Categories.CountAsync();
+
+    string html = Layout("Dashboard", $"""
+        <h1>BookShop Dashboard</h1>
+        <div class='cards'>
+            <div class='card'><h2>{books}</h2> Total Books</div>
+            <div class='card'><h2>{authors}</h2> Authors</div>
+            <div class='card'><h2>{sellers}</h2> Sellers</div>
+            <div class='card'><h2>{categories}</h2> Categories</div>
+        </div>
+        <h2>Welcome to BookShop Management System</h2>
+        <p>Manage books, authors, sellers, categories and customer billing.</p>
+        """);
+
+    return Results.Content(html, "text/html");
+});
+
+// ======================================================
+// BOOK MANAGEMENT
+// ======================================================
+
+app.MapGet("/books", async (HttpContext ctx, BookShopContext db, int? id) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var selected = id.HasValue
+        ? await db.Books.FindAsync(id.Value)
+        : null;
+
+    var books = await db.Books
+        .Include(x => x.Author)
+        .Include(x => x.Category)
+        .ToListAsync();
+
+    string form = $"""
+        <h2>Manage Books</h2>
+        <form method='post' action='/books/save'>
+            <input type='hidden' name='id' value='{selected?.BId ?? 0}'>
+            <label>Book Title</label>
+            <input name='name' placeholder='Book Title' required value='{E(selected?.BName)}'>
+            <label>Author</label>
+            <select name='authorId'>{await AuthorOptions(db, selected?.AuthorId)}</select>
+            <label>Category</label>
+            <select name='categoryId'>{await CategoryOptions(db, selected?.CategoryId)}</select>
+            <label>Price</label>
+            <input name='price' type='number' step='0.01' min='0' required value='{selected?.BPrice ?? 0}'>
+            <label>Quantity</label>
+            <input name='qty' type='number' min='0' required value='{selected?.BQty ?? 0}'>
+            <button>Save Book</button>
+        </form>
+        """;
+
+    string rows = string.Join("", books.Select(b => $"""
+        <tr>
+            <td>{b.BId}</td>
+            <td>{E(b.BName)}</td>
+            <td>{E(b.Author?.AutName)}</td>
+            <td>{E(b.Category?.CatName)}</td>
+            <td>{b.BQty}</td>
+            <td>{b.BPrice}</td>
+            <td><a href='/books?id={b.BId}'>Select</a>
+            <form method='post' action='/books/delete' class='inline'>
+                <input type='hidden' name='id' value='{b.BId}'>
+                <button class='danger'>Delete</button>
+            </form></td>
+        </tr>
+        """));
+
+    return Results.Content(Layout("Manage Books",
+        form + Table("ID,Book Name,Author,Category,Quantity,Price,Actions",
+        rows)), "text/html");
+});
+
+app.MapPost("/books/save", async (HttpContext ctx, BookShopContext db) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var f = await ctx.Request.ReadFormAsync();
+    int id = int.Parse(f["id"].ToString());
+    int authorId = int.Parse(f["authorId"].ToString());
+    int categoryId = int.Parse(f["categoryId"].ToString());
+    int qty = int.Parse(f["qty"].ToString());
+    decimal price = decimal.Parse(f["price"].ToString());
+
+    Book? book = id == 0 ? new Book() : await db.Books.FindAsync(id);
+
+    if (book == null) return Results.NotFound();
+
+    book.BName = f["name"].ToString();
+    book.AuthorId = authorId;
+    book.CategoryId = categoryId;
+    book.BQty = qty;
+    book.BPrice = price;
+
+    if (id == 0) db.Books.Add(book);
+
+    await db.SaveChangesAsync();
+    return Results.Redirect("/books");
+});
+
+app.MapPost("/books/delete", async (HttpContext ctx, BookShopContext db) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var f = await ctx.Request.ReadFormAsync();
+    int id = int.Parse(f["id"].ToString());
+
+    var book = await db.Books.FindAsync(id);
+
+    if (book != null)
+    {
+        bool billed = await db.BillItems.AnyAsync(x => x.BId == id);
+        if (!billed)
+        {
+            db.Books.Remove(book);
+            await db.SaveChangesAsync();
+        }
+    }
+
+    return Results.Redirect("/books");
+});
+
+// ======================================================
+// AUTHOR MANAGEMENT
+// ======================================================
+
+app.MapGet("/authors", async (HttpContext ctx, BookShopContext db, int? id) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var selected = id.HasValue
+        ? await db.Authors.FindAsync(id.Value) : null;
+
+    var list = await db.Authors.ToListAsync();
+
+    string form = $"""
+        <h2>Manage Authors</h2>
+        <form method='post' action='/authors/save'>
+            <input type='hidden' name='id' value='{selected?.AutId ?? 0}'>
+            <label>Author Name</label>
+            <input name='name' required value='{E(selected?.AutName)}'>
+            <label>Gender</label>
+            <input name='gender' value='{E(selected?.AutGender)}'>
+            <label>Country</label>
+            <input name='country' value='{E(selected?.AutCountry)}'>
+            <button>Save Author</button>
+        </form>
+        """;
+
+    string rows = string.Join("", list.Select(a => $"""
+        <tr><td>{a.AutId}</td><td>{E(a.AutName)}</td>
+        <td>{E(a.AutGender)}</td><td>{E(a.AutCountry)}</td>
+        <td><a href='/authors?id={a.AutId}'>Select</a>
+        <form method='post' action='/authors/delete' class='inline'>
+        <input type='hidden' name='id' value='{a.AutId}'>
+        <button class='danger'>Delete</button></form></td></tr>
+        """));
+
+    return Results.Content(Layout("Authors", form +
+        Table("ID,Author Name,Gender,Country,Actions", rows)),
+        "text/html");
+});
+
+app.MapPost("/authors/save", async (HttpContext ctx, BookShopContext db) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var f = await ctx.Request.ReadFormAsync();
+    int id = int.Parse(f["id"].ToString());
+
+    var a = id == 0 ? new Author() : await db.Authors.FindAsync(id);
+    if (a == null) return Results.NotFound();
+
+    a.AutName = f["name"].ToString();
+    a.AutGender = f["gender"].ToString();
+    a.AutCountry = f["country"].ToString();
+
+    if (id == 0) db.Authors.Add(a);
+
+    await db.SaveChangesAsync();
+    return Results.Redirect("/authors");
+});
+
+app.MapPost("/authors/delete", async (HttpContext ctx, BookShopContext db) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var f = await ctx.Request.ReadFormAsync();
+    int id = int.Parse(f["id"].ToString());
+
+    var a = await db.Authors.FindAsync(id);
+
+    if (a != null && !await db.Books.AnyAsync(x => x.AuthorId == id))
+    {
+        db.Authors.Remove(a);
+        await db.SaveChangesAsync();
+    }
+
+    return Results.Redirect("/authors");
+});
+
+// ======================================================
+// SELLER MANAGEMENT
+// ======================================================
+
+app.MapGet("/sellers", async (HttpContext ctx, BookShopContext db, int? id) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var selected = id.HasValue
+        ? await db.Sellers.FindAsync(id.Value) : null;
+
+    var list = await db.Sellers.ToListAsync();
+
+    string form = $"""
+        <h2>Manage Sellers</h2>
+        <form method='post' action='/sellers/save'>
+            <input type='hidden' name='id' value='{selected?.SellId ?? 0}'>
+            <label>Seller Name</label>
+            <input name='name' required value='{E(selected?.SellName)}'>
+            <label>Email</label>
+            <input name='email' type='email' value='{E(selected?.SellEmail)}'>
+            <label>Phone</label>
+            <input name='phone' value='{E(selected?.SellPhone)}'>
+            <label>Address</label>
+            <input name='address' value='{E(selected?.SellAddress)}'>
+            <button>Save Seller</button>
+        </form>
+        """;
+
+    string rows = string.Join("", list.Select(s => $"""
+        <tr><td>{s.SellId}</td><td>{E(s.SellName)}</td>
+        <td>{E(s.SellEmail)}</td><td>{E(s.SellPhone)}</td>
+        <td>{E(s.SellAddress)}</td>
+        <td><a href='/sellers?id={s.SellId}'>Select</a>
+        <form method='post' action='/sellers/delete' class='inline'>
+        <input type='hidden' name='id' value='{s.SellId}'>
+        <button class='danger'>Delete</button></form></td></tr>
+        """));
+
+    return Results.Content(Layout("Sellers", form +
+        Table("ID,Name,Email,Phone,Address,Actions", rows)),
+        "text/html");
+});
+
+app.MapPost("/sellers/save", async (HttpContext ctx, BookShopContext db) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var f = await ctx.Request.ReadFormAsync();
+    int id = int.Parse(f["id"].ToString());
+
+    var s = id == 0 ? new Seller() : await db.Sellers.FindAsync(id);
+    if (s == null) return Results.NotFound();
+
+    s.SellName = f["name"].ToString();
+    s.SellEmail = f["email"].ToString();
+    s.SellPhone = f["phone"].ToString();
+    s.SellAddress = f["address"].ToString();
+
+    if (id == 0) db.Sellers.Add(s);
+
+    await db.SaveChangesAsync();
+    return Results.Redirect("/sellers");
+});
+
+app.MapPost("/sellers/delete", async (HttpContext ctx, BookShopContext db) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var f = await ctx.Request.ReadFormAsync();
+    int id = int.Parse(f["id"].ToString());
+
+    var s = await db.Sellers.FindAsync(id);
+
+    if (s != null)
+    {
+        db.Sellers.Remove(s);
+        await db.SaveChangesAsync();
+    }
+
+    return Results.Redirect("/sellers");
+});
+
+// ======================================================
+// CATEGORY MANAGEMENT
+// ======================================================
+
+app.MapGet("/categories", async (HttpContext ctx, BookShopContext db, int? id) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var selected = id.HasValue
+        ? await db.Categories.FindAsync(id.Value) : null;
+
+    var list = await db.Categories.ToListAsync();
+
+    string form = $"""
+        <h2>Manage Categories</h2>
+        <form method='post' action='/categories/save'>
+            <input type='hidden' name='id' value='{selected?.CatId ?? 0}'>
+            <label>Category Name</label>
+            <input name='name' required value='{E(selected?.CatName)}'>
+            <label>Description</label>
+            <input name='description' value='{E(selected?.CatDescription)}'>
+            <button>Save Category</button>
+        </form>
+        """;
+
+    string rows = string.Join("", list.Select(c => $"""
+        <tr><td>{c.CatId}</td><td>{E(c.CatName)}</td>
+        <td>{E(c.CatDescription)}</td>
+        <td><a href='/categories?id={c.CatId}'>Select</a>
+        <form method='post' action='/categories/delete' class='inline'>
+        <input type='hidden' name='id' value='{c.CatId}'>
+        <button class='danger'>Delete</button></form></td></tr>
+        """));
+
+    return Results.Content(Layout("Categories", form +
+        Table("ID,Category,Description,Actions", rows)),
+        "text/html");
+});
+
+app.MapPost("/categories/save", async (HttpContext ctx, BookShopContext db) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var f = await ctx.Request.ReadFormAsync();
+    int id = int.Parse(f["id"].ToString());
+
+    var c = id == 0 ? new Category() : await db.Categories.FindAsync(id);
+    if (c == null) return Results.NotFound();
+
+    c.CatName = f["name"].ToString();
+    c.CatDescription = f["description"].ToString();
+
+    if (id == 0) db.Categories.Add(c);
+
+    await db.SaveChangesAsync();
+    return Results.Redirect("/categories");
+});
+
+app.MapPost("/categories/delete", async (HttpContext ctx, BookShopContext db) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var f = await ctx.Request.ReadFormAsync();
+    int id = int.Parse(f["id"].ToString());
+
+    var c = await db.Categories.FindAsync(id);
+
+    if (c != null && !await db.Books.AnyAsync(x => x.CategoryId == id))
+    {
+        db.Categories.Remove(c);
+        await db.SaveChangesAsync();
+    }
+
+    return Results.Redirect("/categories");
+});
+
+// ======================================================
+// BILLING MODULE
+// ======================================================
+
+app.MapGet("/billing", async (HttpContext ctx, BookShopContext db) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var books = await db.Books.ToListAsync();
+
+    string options = string.Join("", books.Select(b =>
+        $"<option value='{b.BId}'>{E(b.BName)} - Rs.{b.BPrice} (Stock: {b.BQty})</option>"));
+
+    string rows = string.Join("", books.Select(b => $"""
+        <tr><td>{b.BId}</td><td>{E(b.BName)}</td>
+        <td>{b.BQty}</td><td>{b.BPrice}</td>
+        <td><a href='/billing?bookId={b.BId}'>Select</a></td></tr>
+        """));
+
+    int? bookId = int.TryParse(ctx.Request.Query["bookId"], out int selectedId)
+        ? selectedId : null;
+
+    string form = $"""
+        <h2>Book Details</h2>
+        <form method='post' action='/billing/add'>
+            <label>Select Book</label>
+            <select name='bookId' required>{options}</select>
+            <label>Quantity</label>
+            <input type='number' name='quantity' min='1' value='1' required>
+            <button>Add To Bill</button>
+        </form>
+        <p><a href='/billing/history'>View Previous Bills</a></p>
+        <h2>Book List</h2>
+        """;
+
+    return Results.Content(Layout("Billing",
+        form + Table("ID,Book Name,Stock,Price,Action", rows)),
+        "text/html");
+});
+
+app.MapPost("/billing/add", async (HttpContext ctx, BookShopContext db) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var f = await ctx.Request.ReadFormAsync();
+    int bookId = int.Parse(f["bookId"].ToString());
+    int quantity = int.Parse(f["quantity"].ToString());
+
+    if (quantity <= 0) return Results.BadRequest("Invalid quantity.");
+
+    var book = await db.Books.FindAsync(bookId);
+
+    if (book == null || book.BQty < quantity)
+        return Results.Content(
+            Layout("Billing", "<h2>Book not found or insufficient stock!</h2>"),
+            "text/html");
+
+    book.BQty -= quantity;
+
+    var bill = new Bill
+    {
+        BillingDate = DateTime.Now,
+        GrandTotal = book.BPrice * quantity
+    };
+
+    bill.Items.Add(new BillItem
+    {
+        BId = book.BId,
+        Quantity = quantity,
+        Price = book.BPrice,
+        Total = book.BPrice * quantity
+    });
+
+    db.Bills.Add(bill);
+    await db.SaveChangesAsync();
+
+    return Results.Redirect($"/billing/invoice/{bill.BillId}");
+});
+
+// ======================================================
+// INVOICE AND PRINT
+// ======================================================
+
+app.MapGet("/billing/invoice/{id:int}", async (
+    HttpContext ctx, BookShopContext db, int id) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var bill = await db.Bills
+        .Include(x => x.Items)
+        .ThenInclude(x => x.Book)
+        .FirstOrDefaultAsync(x => x.BillId == id);
+
+    if (bill == null) return Results.NotFound();
+
+    string rows = string.Join("", bill.Items.Select(x => $"""
+        <tr><td>{E(x.Book?.BName)}</td>
+        <td>{x.Price}</td><td>{x.Quantity}</td>
+        <td>{x.Total}</td></tr>
+        """));
+
+    string html = $"""
+        <div class='invoice'>
+        <h1>BookShop</h1>
+        <h2>Customer Bill</h2>
+        <p>Bill Number: {bill.BillId}</p>
+        <p>Billing Date: {bill.BillingDate:dd-MM-yyyy HH:mm}</p>
+        {Table("Book Name,Price,Quantity,Total", rows)}
+        <h2>Grand Total: Rs.{bill.GrandTotal}</h2>
+        <button onclick='window.print()'>Print Bill</button>
+        <a href='/billing'>New Bill</a>
+        </div>
+        """;
+
+    return Results.Content(Layout("Invoice", html), "text/html");
+});
+
+// ======================================================
+// BILL HISTORY
+// ======================================================
+
+app.MapGet("/billing/history", async (HttpContext ctx, BookShopContext db) =>
+{
+    if (!LoggedIn(ctx)) return Results.Redirect("/");
+
+    var bills = await db.Bills
+        .OrderByDescending(x => x.BillingDate)
+        .ToListAsync();
+
+    string rows = string.Join("", bills.Select(b => $"""
+        <tr><td>{b.BillId}</td>
+        <td>{b.BillingDate:dd-MM-yyyy HH:mm}</td>
+        <td>Rs.{b.GrandTotal}</td>
+        <td><a href='/billing/invoice/{b.BillId}'>View / Print</a></td></tr>
+        """));
+
+    return Results.Content(Layout("Billing History",
+        Table("Bill ID,Billing Date,Grand Total,Action", rows)),
+        "text/html");
+});
+
+app.Run();
+
+// ======================================================
+// HELPER METHODS
+// ======================================================
+
+static bool LoggedIn(HttpContext ctx)
+{
+    return ctx.Session.GetString("User") != null;
+}
+
+static string E(string? value)
+{
+    return WebUtility.HtmlEncode(value ?? "");
+}
+
+static async Task<string> AuthorOptions(
+    BookShopContext db, int? selected)
+{
+    var authors = await db.Authors.ToListAsync();
+
+    return string.Join("", authors.Select(a =>
+        $"<option value='{a.AutId}' {(a.AutId == selected ? "selected" : "")}>{E(a.AutName)}</option>"));
+}
+
+static async Task<string> CategoryOptions(
+    BookShopContext db, int? selected)
+{
+    var categories = await db.Categories.ToListAsync();
+
+    return string.Join("", categories.Select(c =>
+        $"<option value='{c.CatId}' {(c.CatId == selected ? "selected" : "")}>{E(c.CatName)}</option>"));
+}
+
+static string Table(string headers, string rows)
+{
+    string head = string.Join("", headers.Split(',')
+        .Select(h => $"<th>{h}</th>"));
+
+    return $"""
+        <div class='table-wrap'>
+        <table>
+        <thead><tr>{head}</tr></thead>
+        <tbody>{rows}</tbody>
+        </table>
+        </div>
+        """;
+}
+
+// ======================================================
+// LOGIN PAGE
+// ======================================================
+
+static string LoginPage(string error = "")
+{
+    return $"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <title>BookShop Login</title>
+    <style>{Css()}</style>
+    </head>
+    <body class='login-body'>
+    <div class='login-box'>
+        <h1>BookShop Management</h1>
+        <h3>Administrator Login</h3>
+        <p class='error'>{E(error)}</p>
+        <form method='post' action='/login'>
+            <label>Username</label>
+            <input name='username' placeholder='Enter username' required>
+            <label>Password</label>
+            <input type='password' name='password' placeholder='Password' required>
+            <button>Login</button>
+        </form>
+        <p>Demo: admin / admin123</p>
+    </div>
+    </body>
+    </html>
+    """;
+}
+
+// ======================================================
+// MAIN LAYOUT AND SIDEBAR
+// ======================================================
+
+static string Layout(string title, string content)
+{
+    return $"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>{E(title)} - BookShop</title>
+        <meta name='viewport' content='width=device-width, initial-scale=1'>
+        <style>{Css()}</style>
+    </head>
+    <body>
+        <aside class='sidebar'>
+            <h2>🛒 BookShop</h2>
+            <a href='/dashboard'>🏠 Dashboard</a>
+            <a href='/books'>📚 Books</a>
+            <a href='/authors'>✍ Authors</a>
+            <a href='/sellers'>👤 Sellers</a>
+            <a href='/categories'>▦ Categories</a>
+            <a href='/billing'>💳 Billing</a>
+            <a href='/logout'>🚪 Logout</a>
+        </aside>
+        <main class='main'>
+            {content}
+        </main>
+    </body>
+    </html>
+    """;
+}
+
+// ======================================================
+// CSS DESIGN
+// ======================================================
+
+static string Css()
+{
+    return """
+    * { box-sizing:border-box; }
+
+    body {
+        margin:0;
+        font-family:Arial,sans-serif;
+        background:#f4f6f9;
+        color:#333;
+    }
+
+    .login-body {
+        background:linear-gradient(120deg,#009688,#34a853);
+        min-height:100vh;
+        display:flex;
+        justify-content:center;
+        align-items:center;
+    }
+
+    .login-box {
+        width:350px;
+        background:white;
+        padding:30px;
+        border-radius:12px;
+        box-shadow:0 5px 20px #555;
+    }
+
+    .login-box h1 {
+        text-align:center;
+        color:#087e76;
+        font-size:25px;
+    }
+
+    .sidebar {
+        position:fixed;
+        top:0;
+        left:0;
+        width:220px;
+        height:100vh;
+        background:#006c70;
+        padding:20px;
+        color:white;
+    }
+
+    .sidebar h2 {
+        text-align:center;
+        margin-bottom:35px;
+    }
+
+    .sidebar a {
+        display:block;
+        padding:14px 10px;
+        color:white;
+        text-decoration:none;
+        margin-bottom:8px;
+        border-radius:5px;
+    }
+
+    .sidebar a:hover {
+        background:#078c82;
+    }
+
+    .main {
+        margin-left:220px;
+        padding:30px;
+    }
+
+    h1,h2 {
+        color:#087e76;
+    }
+
+    form {
+        background:white;
+        padding:20px;
+        margin-bottom:25px;
+        border-radius:8px;
+        max-width:500px;
+        box-shadow:0 2px 8px #ddd;
+    }
+
+    label {
+        display:block;
+        margin-top:12px;
+        font-weight:bold;
+        color:#258777;
+    }
+
+    input,select {
+        width:100%;
+        padding:11px;
+        margin-top:7px;
+        border:1px solid #ccc;
+        border-radius:5px;
+    }
+
+    button {
+        background:#16865d;
+        color:white;
+        border:none;
+        padding:11px 20px;
+        margin-top:15px;
+        cursor:pointer;
+        border-radius:5px;
+    }
+
+    button:hover {
+        background:#096b48;
+    }
+
+    .danger {
+        background:#dc3545;
+        padding:7px 12px;
+        margin:0;
+    }
+
+    .inline {
+        display:inline;
+        padding:0;
+        margin:0;
+        box-shadow:none;
+        background:transparent;
+    }
+
+    .table-wrap {
+        overflow-x:auto;
+    }
+
+    table {
+        width:100%;
+        border-collapse:collapse;
+        background:white;
+        margin-top:20px;
+    }
+
+    th {
+        background:#07847f;
+        color:white;
+        padding:13px;
+        text-align:left;
+    }
+
+    td {
+        padding:12px;
+        border-bottom:1px solid #ddd;
+    }
+
+    tr:nth-child(even) {
+        background:#e4eeee;
+    }
+
+    a {
+        color:#087e76;
+    }
+
+    .cards {
+        display:grid;
+        grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+        gap:20px;
+        margin:25px 0;
+    }
+
+    .card {
+        background:white;
+        padding:25px;
+        text-align:center;
+        border-radius:8px;
+        box-shadow:0 2px 8px #ddd;
+    }
+
+    .card h2 {
+        font-size:30px;
+    }
+
+    .invoice {
+        background:white;
+        padding:25px;
+    }
+
+    .error {
+        color:red;
+        text-align:center;
+    }
+
+    @media(max-width:700px) {
+        .sidebar {
+            position:relative;
+            width:100%;
+            height:auto;
+        }
+
+        .main {
+            margin-left:0;
+            padding:15px;
+        }
+    }
+
+    @media print {
+        .sidebar,button,.invoice>a {
+            display:none !important;
+        }
+
+        .main {
+            margin:0;
+        }
+    }
+    """;
+}
+
+// ======================================================
+// DATABASE MODELS
+// ======================================================
+
+public class Book
+{
+    public int BId { get; set; }
+    public string BName { get; set; } = "";
+    public int AuthorId { get; set; }
+    public int CategoryId { get; set; }
+    public int BQty { get; set; }
+    public decimal BPrice { get; set; }
+
+    public Author? Author { get; set; }
+    public Category? Category { get; set; }
+}
+
+public class Author
+{
+    public int AutId { get; set; }
+    public string AutName { get; set; } = "";
+    public string AutGender { get; set; } = "";
+    public string AutCountry { get; set; } = "";
+}
+
+public class Seller
+{
+    public int SellId { get; set; }
+    public string SellName { get; set; } = "";
+    public string SellEmail { get; set; } = "";
+    public string SellPhone { get; set; } = "";
+    public string SellAddress { get; set; } = "";
+}
+
+public class Category
+{
+    public int CatId { get; set; }
+    public string CatName { get; set; } = "";
+    public string CatDescription { get; set; } = "";
+}
+
+public class Bill
+{
+    public int BillId { get; set; }
+    public DateTime BillingDate { get; set; }
+    public decimal GrandTotal { get; set; }
+    public List<BillItem> Items { get; set; } = new();
+}
+
+public class BillItem
+{
+    public int ItemId { get; set; }
+    public int BillId { get; set; }
+    public int BId { get; set; }
+    public int Quantity { get; set; }
+    public decimal Price { get; set; }
+    public decimal Total { get; set; }
+
+    public Bill? Bill { get; set; }
+    public Book? Book { get; set; }
+}
+
+// ======================================================
+// ENTITY FRAMEWORK DATABASE CONTEXT
+// ======================================================
+
+public class BookShopContext : DbContext
+{
+    public BookShopContext(
+        DbContextOptions<BookShopContext> options)
+        : base(options)
+    {
+    }
+
+    public DbSet<Book> Books => Set<Book>();
+    public DbSet<Author> Authors => Set<Author>();
+    public DbSet<Seller> Sellers => Set<Seller>();
+    public DbSet<Category> Categories => Set<Category>();
+    public DbSet<Bill> Bills => Set<Bill>();
+    public DbSet<BillItem> BillItems => Set<BillItem>();
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        modelBuilder.Entity<Book>()
+            .HasOne(x => x.Author)
+            .WithMany()
+            .HasForeignKey(x => x.AuthorId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<Book>()
+            .HasOne(x => x.Category)
+            .WithMany()
+            .HasForeignKey(x => x.CategoryId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<BillItem>()
+            .HasOne(x => x.Bill)
+            .WithMany(x => x.Items)
+            .HasForeignKey(x => x.BillId);
+
+        modelBuilder.Entity<BillItem>()
+            .HasOne(x => x.Book)
+            .WithMany()
+            .HasForeignKey(x => x.BId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        modelBuilder.Entity<Book>()
+            .Property(x => x.BPrice)
+            .HasPrecision(18, 2);
+
+        modelBuilder.Entity<Bill>()
+            .Property(x => x.GrandTotal)
+            .HasPrecision(18, 2);
+
+        modelBuilder.Entity<BillItem>()
+            .Property(x => x.Price)
+            .HasPrecision(18, 2);
+
+        modelBuilder.Entity<BillItem>()
+            .Property(x => x.Total)
+            .HasPrecision(18, 2);
+    }
+}
